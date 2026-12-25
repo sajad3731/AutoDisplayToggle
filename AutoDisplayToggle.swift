@@ -2413,7 +2413,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// and taking that for an unplug switched the panel on every two seconds
     /// until wake, where the queued switch finally landed.
     var screensAsleep = false
-    var screensAsleepSince: Date?
+    /// When the screens slept, in system uptime. macOS counts the time since the
+    /// last input the same way, standing still while the system sleeps.
+    var screensAsleepSince: TimeInterval?
+    /// Passes held back in this sleep; the wake line carries the count.
+    var passesHeldAsleep = 0
     var displaysAsleep: Bool { isSleeping || screensAsleep }
     /// After a wake the external monitor can take a few seconds to come back,
     /// so the panel is not switched on before this moment.
@@ -2438,6 +2442,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var lastWakeRefreshAt: Date?
     /// How long the panel stays lit for a refresh before it goes dark again.
     let wakeRefreshHold: TimeInterval = 1.5
+    /// The pass that ends that moment is still to come.
+    var wakeRefreshPassPending = false
     /// The state the last switch reported success for, until the next pass
     /// sees it. A switch that reports success without taking effect (as during
     /// display sleep) counts as a failure, so the backoff applies to it.
@@ -2449,6 +2455,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var switchOffHelperTimeout: DispatchWorkItem?
     let switchOffHelperLimit: TimeInterval = 30
     var isApplying = false
+    /// Passes held back by the running switch; its own line carries the count.
+    var passesHeldBySwitch = 0
     var failureCount = 0
     let maxFailures = 6
     // بعد از چند شکست پیاپی کمی صبر می‌کنیم، ولی برای همیشه دست نمی‌کشیم
@@ -2460,6 +2468,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// When reconcileWorkItem runs; nil once it has.
     var reconcileDueAt: Date?
     var reconcileTimer: Timer?
+    /// The display picture as last logged, so an unchanged one is not repeated.
+    var lastLoggedDisplays: NSDictionary?
     var lastKnownInternalActive: Bool?
     var signalSources: [DispatchSourceSignal] = []
     var useUserNotifications = false
@@ -4983,18 +4993,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// The display picture a log line is read against: what is connected,
-    /// what is showing, and where.
-    func logDisplays(_ message: String) {
+    /// what is showing, and where. macOS can announce a screen change every
+    /// minute or two with nothing in this picture different; with
+    /// `onlyChanges`, those are counted in an hourly line instead.
+    func logDisplays(_ message: String, onlyChanges: Bool = false) {
         let online = onlineDisplays()
         let builtin = online.first { CGDisplayIsBuiltin($0) != 0 }
-        Log.info(.display, message, [
+        let fields: [String: Any] = [
             "online": online.count,
             "externalActive": online.filter { CGDisplayIsBuiltin($0) == 0 && CGDisplayIsActive($0) != 0 }.count,
             "builtinPresent": builtin != nil,
             "builtinShowing": builtin.map(internalIsShowing) ?? false,
             "lidClosed": PowerState.isLidClosed,
             "layout": DesktopPicture.geometry(),
-        ])
+        ]
+        let picture = NSDictionary(dictionary: fields)
+        if onlyChanges, picture == lastLoggedDisplays {
+            Log.info(.display, "\(message), same displays", throttle: 3600)
+            return
+        }
+        lastLoggedDisplays = picture
+        Log.info(.display, message, fields)
     }
 
     /// The built-in panel still takes part in the desktop: switched on, or in a
@@ -5338,7 +5357,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard screensAsleep, let since = screensAsleepSince else { return false }
         let anyInput = CGEventType(rawValue: ~0) ?? .mouseMoved
         let idle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyInput)
-        guard idle + 2 < Date().timeIntervalSince(since) else { return false }
+        // Both in uptime. Against the clock on the wall, every system sleep
+        // made the input from before it look like input since.
+        guard idle + 2 < ProcessInfo.processInfo.systemUptime - since else { return false }
         Log.warning(.lifecycle, "input since screens slept but no wake notification, clearing",
                     ["idleSeconds": Int(idle), "systemAsleep": isSleeping])
         // A dark wake reports input too, with the system still asleep; that
@@ -5386,7 +5407,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             Log.warning(.display, "display refresh after wake failed", fields)
         }
+        // This pass replaces any already waiting: one landing inside the hold
+        // would do nothing and leave the panel lit until the next timer tick.
+        reconcileWorkItem?.cancel()
         scheduleReconcile(after: ok ? wakeRefreshHold + 0.1 : 2.0, reason: "display refresh")
+        wakeRefreshPassPending = ok
     }
 
     /// Nothing at all on screen: the one state the user cannot find a way out
@@ -5418,18 +5443,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard !clearStaleScreensAsleep() else { return }
         guard isEnabled else { return }
         // Written so a quiet stretch in the log says whether nothing happened
-        // or everything was held back.
+        // or everything was held back: one line per sleep, and the count on
+        // the wake.
         guard !displaysAsleep else {
-            Log.info(.display, "switching held while asleep",
-                     ["reason": screensAsleep ? "screens asleep" : "system asleep", "trigger": trigger], throttle: 300)
+            if passesHeldAsleep == 0 {
+                Log.info(.display, "switching held while asleep",
+                         ["reason": screensAsleep ? "screens asleep" : "system asleep", "trigger": trigger])
+            }
+            passesHeldAsleep += 1
             return
         }
+        passesHeldAsleep = 0
         if isApplying {
             // A switch-off waits up to ten seconds in its helper. A monitor
             // unplugged meanwhile leaves every screen black for that long, so
             // the switch-off gives way the moment nothing else is connected.
             guard switchOffHelper != nil, !hasActiveExternal() else {
-                Log.info(.display, "switching held, a switch is in progress", ["trigger": trigger], throttle: 60)
+                passesHeldBySwitch += 1
                 return
             }
             Log.info(.display, "external display gone during switch-off, cancelling it", ["trigger": trigger])
@@ -5525,6 +5555,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let externals = externalStates()
         let started = Date()
         isApplying = true
+        passesHeldBySwitch = 0
         let finish: (Bool) -> Void = { [weak self] ok in
             guard let self = self else { return }
             self.isApplying = false
@@ -5541,6 +5572,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                          "trigger": trigger,
                                          "ms": Int(Date().timeIntervalSince(started) * 1000),
                                          "steps": self.lastSwitchSteps,
+                                         "passesHeld": self.passesHeldBySwitch,
                                          "attempt": self.failureCount + 1]
             // Retries without a cooldown would otherwise write a line every pass.
             let throttle: TimeInterval? = self.failureCount > 0 ? 30 : nil
@@ -5573,15 +5605,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let due = Date().addingTimeInterval(delay)
         // Lighting the panel for a refresh after wake reconfigures the
         // displays, and the debounce that follows would keep the panel lit
-        // for seconds instead of the hold. During the hold an earlier pass
-        // already on its way stays.
-        if wakeRefreshing, let refreshed = lastWakeRefreshAt, Date().timeIntervalSince(refreshed) < wakeRefreshHold,
+        // for seconds instead of the hold. The refresh's own pass stays until
+        // it has run: the last of those changes often lands just as the hold
+        // ends, and going by the time alone let it push the pass back.
+        if wakeRefreshPassPending,
            let current = reconcileDueAt, current < due, reconcileWorkItem?.isCancelled == false {
             return
         }
         reconcileWorkItem?.cancel()
+        wakeRefreshPassPending = false
         let item = DispatchWorkItem { [weak self] in
             self?.reconcileDueAt = nil
+            self?.wakeRefreshPassPending = false
             self?.reconcile(trigger: reason)
         }
         reconcileWorkItem = item
@@ -5601,7 +5636,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             Log.info(.lifecycle, "screens did sleep")
             self?.noteDisplaysGoingDark(system: false)
             self?.screensAsleep = true
-            self?.screensAsleepSince = Date()
+            self?.screensAsleepSince = ProcessInfo.processInfo.systemUptime
             self?.reconcileWorkItem?.cancel()
         }
         nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -5619,7 +5654,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // تغییر آرایش مانیتورها (وصل/قطع شدن، تغییر رزولوشن)
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.logDisplays("screen parameters changed")
+            self?.logDisplays("screen parameters changed", onlyChanges: true)
             self?.noteActiveDisplayChange()
             self?.isSleeping = false
             // No failure reset here: every switch attempt changes the screen
@@ -5682,7 +5717,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func handleWake(source: String) {
-        Log.info(.lifecycle, "woke", ["source": source])
+        Log.info(.lifecycle, "woke", ["source": source, "passesHeld": passesHeldAsleep])
+        passesHeldAsleep = 0
         Log.sessionContinues()
         // System wake and screen wake both arrive; the first one decides.
         if let since = displaysDarkSince {
@@ -5765,9 +5801,10 @@ let displayCallback: CGDisplayReconfigurationCallBack = { display, flags, userIn
                                                           (.enabledFlag, "enabled"), (.disabledFlag, "disabled"),
                                                           (.mirrorFlag, "mirrored"), (.unMirrorFlag, "unmirrored")]
     let changes = named.filter { flags.contains($0.0) }.map { $0.1 }
+    let isBuiltin = CGDisplayIsBuiltin(display) != 0
     if !changes.isEmpty {
         Log.info(.display, "display reconfigured",
-                 ["display": display, "builtin": CGDisplayIsBuiltin(display) != 0, "changes": changes])
+                 ["display": display, "builtin": isBuiltin, "changes": changes])
     }
     DispatchQueue.main.async {
         // A monitor unplugged and back before the next pass still counts
@@ -5784,8 +5821,10 @@ let displayCallback: CGDisplayReconfigurationCallBack = { display, flags, userIn
         monitor.edidCache.removeAll()
         // Only a display coming or going is a new situation worth a fresh
         // set of attempts. The panel's own enable and disable arrive here on
-        // every attempt, failed ones included.
-        if flags.contains(.addFlag) || flags.contains(.removeFlag) {
+        // every attempt, failed ones included, and carry the added and removed
+        // flags as well.
+        let ownSwitch = isBuiltin && (flags.contains(.enabledFlag) || flags.contains(.disabledFlag))
+        if !ownSwitch, flags.contains(.addFlag) || flags.contains(.removeFlag) {
             monitor.resetFailureState()
         }
         monitor.scheduleReconcile(after: 2.0, reason: "display reconfigured")

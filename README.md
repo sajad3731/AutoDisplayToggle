@@ -406,7 +406,8 @@ What gets a line:
   sleep and wake, displays added, removed or mirrored, each built-in switch
   with what it was decided from (`was`, `externals`, `lidClosed`), what asked
   for it (`trigger`), how long it took in total and per step (`steps`), and
-  which attempt it was, passes held back while asleep or right after a wake,
+  which attempt it was, passes held back while asleep or right after a wake
+  (`passesHeld` on the wake and switch lines counts them),
   the refresh after a wake (`display refresh due after wake`, `displays
   refreshed after wake`), the backlight creeping up on a dark panel, refresh
   rate and UI size changes, Keep/Revert answers, desktop
@@ -416,7 +417,9 @@ What gets a line:
 Messages that would repeat on the five-second loop are throttled: inside the
 window they are only counted, per display where the message names one, and the
 next line carries `repeats`. A count still waiting when the window ends, or when
-the app exits, gets a line of its own with `repeatsOnly: true`.
+the app exits, gets a line of its own with `repeatsOnly: true`. A screen change
+that leaves the displays as they were last logged is one of these, with a window
+of an hour.
 
 Quick reads:
 
