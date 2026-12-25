@@ -381,7 +381,8 @@ only. Nothing is sent anywhere.
   per line (`ts`, `level`, `cat`, `msg`, `fields`). `ts` is local time with
   its offset (`2026-11-21T17:00:08.123+03:30`), so it lines up with
   `pmset -g log` and Console without converting. It rotates at 2 MB into
-  `events.1.jsonl`, so at most about 4 MB is kept. **Show Logs** in the menu
+  `events.1.jsonl`, so at most about 4 MB is kept. A file moved to the Trash or
+  deleted is started again with the next line. **Show Logs** in the menu
   reveals it in Finder and shows how much space both files take. **Clear
   Logs…** deletes both after asking; the fresh file starts with a
   `logs cleared` line.
@@ -394,13 +395,14 @@ only. Nothing is sent anywhere.
 What gets a line:
 
 - **Errors (`error`):** every failed CoreGraphics, DisplayServices, IOKit,
-  `pmset`, hot key or administrator-prompt call, with its status code; a
-  switching loop that keeps failing; crash reports macOS wrote since the last
-  launch.
+  `pmset`, hot key, notification or administrator-prompt call, with its status
+  code; a switching loop that keeps failing; crash reports macOS wrote since the
+  last launch.
 - **Warnings (`warning`):** every warning notification, a run that didn't exit
   cleanly (crash, force quit, power loss), a panic reset. A run killed during
   logout, restart or shutdown is logged as such (`info`), not as a crash.
-- **Behavior (`info`):** launch (version, macOS, model), exit and its reason,
+- **Behavior (`info`):** launch (version, macOS, model) and the settings it
+  started with, each setting changed in the menu, exit and its reason,
   sleep and wake, displays added, removed or mirrored, each built-in switch
   with what it was decided from (`was`, `externals`, `lidClosed`), what asked
   for it (`trigger`), how long it took in total and per step (`steps`), and
@@ -408,12 +410,13 @@ What gets a line:
   the refresh after a wake (`display refresh due after wake`, `displays
   refreshed after wake`), the backlight creeping up on a dark panel, refresh
   rate and UI size changes, Keep/Revert answers, desktop
-  repairs, user actions, and every notification, shown or silenced.
+  repairs, user actions, a changed time zone, whether macOS allows the app's
+  notifications, and every notification, shown or silenced.
 
 Messages that would repeat on the five-second loop are throttled: inside the
-window they are only counted, and the next line carries `repeats`. A count still
-waiting when the window ends, or when the app exits, gets a line of its own with
-`repeatsOnly: true`.
+window they are only counted, per display where the message names one, and the
+next line carries `repeats`. A count still waiting when the window ends, or when
+the app exits, gets a line of its own with `repeatsOnly: true`.
 
 Quick reads:
 

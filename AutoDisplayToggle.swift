@@ -358,6 +358,7 @@ enum Log {
     nonisolated(unsafe) private static var handle: FileHandle?
     nonisolated(unsafe) private static var throttled: [String: ThrottleEntry] = [:]
     nonisolated(unsafe) private static var drainTimer: DispatchSourceTimer?
+    nonisolated(unsafe) private static var reportedOpenFailure = false
 
     /// A throttled message and how many of its repeats are waiting to be
     /// counted in the log.
@@ -368,6 +369,8 @@ enum Log {
         let level: Level
         let category: Category
         let message: String
+        /// The display the message is about, if any.
+        let display: Any?
     }
 
     /// Local time with its offset, such as 2026-11-21T17:00:08.123+03:30, so a
@@ -398,14 +401,16 @@ enum Log {
     /// `throttle` keeps a message that repeats on a timer from flooding the
     /// log: within the window, repeats are only counted, and the next one
     /// written after it carries that count as `repeats`. A count still
-    /// waiting once the window has passed gets a `repeatsOnly` line.
+    /// waiting once the window has passed gets a `repeatsOnly` line. Each
+    /// display counts on its own, so one failing does not hide another.
     static func write(_ level: Level, _ category: Category, _ message: String, _ fields: [String: Any],
                       throttle: TimeInterval?) {
         let now = Date()
         queue.async {
             var fields = fields
             if let window = throttle {
-                let key = "\(category.rawValue)|\(message)"
+                let display = fields["display"]
+                let key = "\(category.rawValue)|\(message)|\(display.map { "\($0)" } ?? "")"
                 if var entry = throttled[key], now.timeIntervalSince(entry.last) < window {
                     entry.suppressed += 1
                     throttled[key] = entry
@@ -413,7 +418,8 @@ enum Log {
                 }
                 if let suppressed = throttled[key]?.suppressed, suppressed > 0 { fields["repeats"] = suppressed }
                 throttled[key] = ThrottleEntry(last: now, suppressed: 0, window: window,
-                                               level: level, category: category, message: message)
+                                               level: level, category: category, message: message,
+                                               display: display)
             }
             emit(level, category, message, fields, at: now)
         }
@@ -447,9 +453,10 @@ enum Log {
         let now = Date()
         for (key, entry) in throttled where entry.suppressed > 0 {
             guard force || now.timeIntervalSince(entry.last) >= entry.window else { continue }
-            emit(entry.level, entry.category, entry.message,
-                 ["repeats": entry.suppressed, "repeatsOnly": true,
-                  "since": timestamp.string(from: entry.last)], at: now)
+            var fields: [String: Any] = ["repeats": entry.suppressed, "repeatsOnly": true,
+                                         "since": timestamp.string(from: entry.last)]
+            if let display = entry.display { fields["display"] = display }
+            emit(entry.level, entry.category, entry.message, fields, at: now)
             throttled[key]?.suppressed = 0
             throttled[key]?.last = now
         }
@@ -481,12 +488,11 @@ enum Log {
     static func clear() {
         queue.sync {
             throttled.removeAll()
-            try? handle?.close()
-            handle = nil
+            closeFile()
             let fm = FileManager.default
             try? fm.removeItem(at: file)
             try? fm.removeItem(at: previousFile)
-            open()
+            openFile()
         }
         info(.lifecycle, "logs cleared")
     }
@@ -519,34 +525,66 @@ enum Log {
     }
 
     private static func append(_ line: Data) {
-        if handle == nil { open() }
-        guard let handle = handle else { return }
-        do {
-            try handle.seekToEnd()
-            try handle.write(contentsOf: line)
-            if try handle.offset() > maxFileBytes { rotate() }
-        } catch {
-            // The unified log copy still went out; drop the handle and reopen
-            // on the next line, in case the file was deleted underneath.
-            try? handle.close()
-            self.handle = nil
+        if let current = handle {
+            if let size = sizeAtPath(current) {
+                if size > maxFileBytes { rotate() }
+            } else {
+                // Trashed or deleted in Finder, or rotated by the panel
+                // watchdog. The old handle would go on taking every line
+                // without an error, into the Trash or into nothing.
+                closeFile()
+            }
+        }
+        // A second try on a fresh handle, so the line that finds the first
+        // one broken is not lost with it.
+        for _ in 0..<2 {
+            if handle == nil { openFile() }
+            guard let handle = handle else { return }
+            if (try? handle.write(contentsOf: line)) != nil { return }
+            closeFile()
         }
     }
 
-    private static func open() {
-        let fm = FileManager.default
-        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        if !fm.fileExists(atPath: file.path) { fm.createFile(atPath: file.path, contents: nil) }
-        handle = try? FileHandle(forWritingTo: file)
+    /// The size of the open file, or nil once `file` no longer leads to it.
+    private static func sizeAtPath(_ handle: FileHandle) -> UInt64? {
+        var opened = stat()
+        var named = stat()
+        guard fstat(handle.fileDescriptor, &opened) == 0, stat(file.path, &named) == 0,
+              opened.st_dev == named.st_dev, opened.st_ino == named.st_ino else { return nil }
+        return UInt64(opened.st_size)
+    }
+
+    /// Opened for appending, which puts every line at the end whoever wrote
+    /// last: the panel watchdog of a run that crashed writes to this file
+    /// while the next run is starting.
+    private static func openFile() {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let descriptor = open(file.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o644)
+        guard descriptor >= 0 else {
+            let code = errno
+            // Only the unified log is left to say so, and once is enough.
+            if !reportedOpenFailure {
+                reportedOpenFailure = true
+                Logger(subsystem: subsystem, category: Category.lifecycle.rawValue)
+                    .log(level: .fault, "log file could not be opened errno=\(code, privacy: .public)")
+            }
+            return
+        }
+        reportedOpenFailure = false
+        handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+
+    private static func closeFile() {
+        try? handle?.close()
+        handle = nil
     }
 
     private static func rotate() {
-        try? handle?.close()
-        handle = nil
+        closeFile()
         let fm = FileManager.default
         try? fm.removeItem(at: previousFile)
         try? fm.moveItem(at: file, to: previousFile)
-        open()
+        openFile()
     }
 
     /// One line describing the machine and the run, so every later line can
@@ -584,8 +622,21 @@ enum Log {
         defaults.set(true, forKey: Preference.sessionOpen)
         defaults.removeObject(forKey: Preference.poweringOffAt)
         startDrainTimer()
+        followTimeZone()
         // A folder scan, off the main thread at launch.
         DispatchQueue.global(qos: .utility).async { reportCrashes() }
+    }
+
+    /// The formatter keeps the zone it was made with, and this app runs for
+    /// weeks: after a trip its lines would no longer match the clock.
+    private static func followTimeZone() {
+        NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: nil) { _ in
+            queue.async {
+                NSTimeZone.resetSystemTimeZone()
+                timestamp.timeZone = .current
+                emit(.info, .lifecycle, "time zone changed", ["zone": TimeZone.current.identifier], at: Date())
+            }
+        }
     }
 
     /// The session is ending: logout, restart or shutdown. Written to disk at
@@ -594,10 +645,13 @@ enum Log {
         info(.lifecycle, "system powering off")
         UserDefaults.standard.set(Date(), forKey: Preference.poweringOffAt)
         flush()
+        // Still running this much later, the logout was cancelled.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 300) { sessionContinues() }
     }
 
     /// A logout that was cancelled leaves the app running; the mark must not
-    /// excuse a crash later in the same run. Any wake clears it.
+    /// excuse a crash later in the same run. Any wake clears it, and so do
+    /// five minutes without the session ending.
     static func sessionContinues() {
         UserDefaults.standard.removeObject(forKey: Preference.poweringOffAt)
     }
@@ -2409,6 +2463,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var lastKnownInternalActive: Bool?
     var signalSources: [DispatchSourceSignal] = []
     var useUserNotifications = false
+    /// The permission as last logged; nil until macOS has answered once.
+    var loggedNotificationPermission: Bool?
     var isWatchingDisplays = false
     var hotKeyRefs: [EventHotKeyRef] = []
     var exitLogged = false
@@ -2518,6 +2574,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// The slider moved while the menu was open. Display sizes change once it
     /// closes: resizing the screen under an open menu would close it anyway.
     var uiSizeStepChanged = false
+    /// The brightness slider moved while the menu was open, logged once it
+    /// closes rather than at every step of the drag.
+    var restoreBrightnessChanged = false
     /// displayKeys of the active displays at the last screen change.
     var lastActiveDisplayKeys: Set<String> = []
     /// A display joined or left since the last size pass. macOS resizes the
@@ -2620,6 +2679,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         retireStaleSleepWatchdogs()
         loadPreferences()
         resolveInternalDisplay()
+        logSettings()
         logDisplays("displays at launch")
         lastActiveDisplayKeys = Set(DesktopPicture.activeDisplays().map(displayKey))
         // A lit panel is a better answer than a remembered one, so this runs
@@ -2998,6 +3058,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Already undone, so a later disablesleep is not this app's.
             defaults.set(false, forKey: Preference.sleepDisabledByApp)
         }
+    }
+
+    /// What the app was set to when the run began. Changes made in the menu
+    /// get a line of their own, so any later line can be read against both.
+    func logSettings() {
+        Log.info(.lifecycle, "settings at launch", [
+            "notifications": notificationsEnabled,
+            "restoreBrightness": Int((savedBrightness * 100).rounded()),
+            "highestRefreshRate": preferHighestRefreshRate,
+            "pinnedRates": pinnedRefreshRates.count,
+            "stayAwakeLidClosed": stayAwakeLidClosed,
+            "matchUISize": matchUISize,
+            "uiSizeStep": uiSizeStep,
+        ])
+    }
+
+    func logSettingChange(_ setting: String, _ value: Any) {
+        Log.info(.user, "setting changed", ["setting": setting, "value": value])
     }
 
     func render(_ state: MenuState) {
@@ -3410,6 +3488,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func toggleNotifications() {
         notificationsEnabled = !notificationsEnabled
+        logSettingChange("notifications", notificationsEnabled)
         // Only worth announcing through the channel being switched on; switching
         // it off silences the announcement anyway.
         if notificationsEnabled {
@@ -3423,6 +3502,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// never leave it black.
     func setRestoreBrightness(_ value: Float) {
         savedBrightness = min(max(value, 0.05), 1.0)
+        restoreBrightnessChanged = true
         refreshMenu()
     }
 
@@ -3881,6 +3961,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func toggleHighestRefreshRate() {
         statusItem.menu?.cancelTracking()
         preferHighestRefreshRate.toggle()
+        logSettingChange("highestRefreshRate", preferHighestRefreshRate)
         refreshMenu()
         guard preferHighestRefreshRate else { return }
         // Switching it on is the moment the user is watching, so every change
@@ -4422,6 +4503,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func toggleMatchUISize() {
         matchUISize.toggle()
+        logSettingChange("matchUISize", matchUISize)
         refreshMenu()
         guard matchUISize else { return }
         // Sizes change as soon as the menu is gone.
@@ -4760,24 +4842,36 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         center.getNotificationSettings { [weak self] settings in
             switch settings.authorizationStatus {
             case .notDetermined:
-                center.requestAuthorization(options: [.alert]) { granted, _ in
+                center.requestAuthorization(options: [.alert]) { granted, error in
+                    if let error = error {
+                        Log.error(.notification, "notification permission request failed",
+                                  ["error": error.localizedDescription], throttle: 300)
+                    }
                     DispatchQueue.main.async {
-                        self?.useUserNotifications = granted
+                        self?.applyNotificationPermission(granted)
                         completion?()
                     }
                 }
             case .authorized, .provisional:
                 DispatchQueue.main.async {
-                    self?.useUserNotifications = true
+                    self?.applyNotificationPermission(true)
                     completion?()
                 }
             default:
                 DispatchQueue.main.async {
-                    self?.useUserNotifications = false
+                    self?.applyNotificationPermission(false)
                     completion?()
                 }
             }
         }
+    }
+
+    /// Asked again on every menu open, so only a change gets a line.
+    func applyNotificationPermission(_ allowed: Bool) {
+        useUserNotifications = allowed
+        guard allowed != loggedNotificationPermission else { return }
+        loggedNotificationPermission = allowed
+        Log.info(.notification, allowed ? "notifications allowed" : "notifications not allowed, sending through osascript")
     }
 
     // Warnings ignore the Notifications switch: silencing routine state changes
@@ -4821,6 +4915,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             task.arguments = ["-e", "display notification \(safeMessage) with title \(safeTitle)"]
+            task.terminationHandler = { finished in
+                guard finished.terminationStatus != 0 else { return }
+                Log.error(.notification, "osascript notification failed",
+                          ["title": title, "status": finished.terminationStatus])
+            }
             do {
                 try task.run()
             } catch {
@@ -5754,8 +5853,13 @@ extension AppDelegate: NSMenuDelegate {
     func menuDidClose(_ menu: NSMenu) {
         isMenuOpen = false
         stopMenuRefreshTimer()
+        if restoreBrightnessChanged {
+            restoreBrightnessChanged = false
+            logSettingChange("restoreBrightness", Int((savedBrightness * 100).rounded()))
+        }
         if uiSizeStepChanged {
             uiSizeStepChanged = false
+            logSettingChange("uiSizeStep", uiSizeStep)
             // Moving the slider asks for every display to follow it again.
             uiSizeManual.removeAll()
             scheduleUISizeMatch(after: 0.3, force: true)
